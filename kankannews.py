@@ -3,16 +3,16 @@
 """
 看看新闻(上海台)直播本地代理 —— https://live.kankanews.com/huikan
 
-    python kankan_live.py               启动，默认 8080
-    python kankan_live.py --port 8099   指定端口
+    python kankannews.py               启动，默认 8080
+    python kankannews.py --port 8099   指定端口
 
 服务接口:
     /live.m3u8              全部频道
-    /playlist.m3u8?id=wxty  单频道（实时展开为绝对地址）
-    /info?id=wxty           当前地址与剩余有效期
+    /playlist.m3u8?id=wxty  单频道
 
-原理: 接口需签名 md5(md5(参数排序拼接 + 密钥))；live_address 是服务端私钥加密的，
-用同一把公钥做 m^e mod n 还原。接口请求与 CDN 拉流都必须带 360 浏览器 UA。
+原理: 接口请求需双重 md5 签名，先按参数名排序拼接并追加密钥做一次 md5，
+再把结果做一次 md5；live_address 由服务端私钥加密，用同一把公钥做 RSA
+幂运算还原。接口请求与 CDN 拉流都必须带 360 浏览器 UA。
 """
 import base64
 import hashlib
@@ -103,18 +103,20 @@ def live_url(cid):
     return url
 
 
-def fetch_playlist(url):
+def fetch_playlist(url, depth=0):
+    if depth > 4:
+        raise RuntimeError("playlist too deep")
     body = urllib.request.urlopen(
         urllib.request.Request(url, headers=CDN_HEADERS), timeout=15).read().decode()
     out, lines, i = [], body.splitlines(), 0
     while i < len(lines):
         line = lines[i].strip()
-        if line.startswith("#EXT-X-STREAM-INF"):          # master -> 取第一路子流
+        if line.startswith("#EXT-X-STREAM-INF"):
             i += 1
             while i < len(lines) and (not lines[i].strip() or lines[i].startswith("#")):
                 i += 1
             if i < len(lines):
-                return fetch_playlist(urllib.parse.urljoin(url, lines[i].strip()))
+                return fetch_playlist(urllib.parse.urljoin(url, lines[i].strip()), depth + 1)
         elif line.startswith("#EXTINF"):
             out += [line, urllib.parse.urljoin(url, lines[i + 1].strip())]
             i += 1
@@ -124,8 +126,19 @@ def fetch_playlist(url):
     return "\n".join(out)
 
 
+def _check_playlist(txt):
+    if not txt.startswith("#EXTM3U") or "#EXTINF" not in txt:
+        raise RuntimeError("unexpected playlist: %r" % txt[:80])
+    return txt
+
+
 def playlist(key):
-    return fetch_playlist(live_url(CHANNELS[key][0]))
+    cid = CHANNELS[key][0]
+    try:
+        return _check_playlist(fetch_playlist(live_url(cid)))
+    except Exception:
+        _cache.pop(cid, None)
+        return _check_playlist(fetch_playlist(live_url(cid)))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -134,12 +147,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, code, body, ctype="application/vnd.apple.mpegurl"):
         body = body.encode()
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -150,18 +166,27 @@ class Handler(BaseHTTPRequestHandler):
                 '#EXTINF:-1 tvg-id="%s" group-title="上海频道",%s\n%s/playlist.m3u8?id=%s\n'
                 % (n, n, base, k) for k, (_, n) in CHANNELS.items())
             return self.send(200, body)
+        if key not in CHANNELS:
+            return self.send(404, "unknown id", "text/plain; charset=utf-8")
         if u.path == "/playlist.m3u8":
-            return self.send(200, playlist(key))
-        if u.path == "/info":
-            url = live_url(CHANNELS[key][0])
-            return self.send(200, json.dumps(
-                {"id": key, "name": CHANNELS[key][1], "url": url,
-                 "expires_in": expires(url) - int(time.time())},
-                ensure_ascii=False, indent=2), "application/json; charset=utf-8")
-        self.send(404, "not found", "text/plain")
+            try:
+                body = playlist(key)
+            except Exception as e:
+                return self.send(502, "upstream error: %s" % e, "text/plain; charset=utf-8")
+            return self.send(200, body)
+        self.send(404, "not found", "text/plain; charset=utf-8")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 if __name__ == "__main__":
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8080
     print("服务已启动: http://127.0.0.1:%d/live.m3u8" % port)
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    Server(("127.0.0.1", port), Handler).serve_forever()
