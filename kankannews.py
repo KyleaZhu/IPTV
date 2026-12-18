@@ -103,9 +103,7 @@ def live_url(cid):
     return url
 
 
-def fetch_playlist(url, depth=0):
-    if depth > 4:
-        raise RuntimeError("playlist too deep")
+def fetch_playlist(url):
     body = urllib.request.urlopen(
         urllib.request.Request(url, headers=CDN_HEADERS), timeout=15).read().decode()
     out, lines, i = [], body.splitlines(), 0
@@ -116,7 +114,7 @@ def fetch_playlist(url, depth=0):
             while i < len(lines) and (not lines[i].strip() or lines[i].startswith("#")):
                 i += 1
             if i < len(lines):
-                return fetch_playlist(urllib.parse.urljoin(url, lines[i].strip()), depth + 1)
+                return fetch_playlist(urllib.parse.urljoin(url, lines[i].strip()))
         elif line.startswith("#EXTINF"):
             out += [line, urllib.parse.urljoin(url, lines[i + 1].strip())]
             i += 1
@@ -126,36 +124,18 @@ def fetch_playlist(url, depth=0):
     return "\n".join(out)
 
 
-def _check_playlist(txt):
-    if not txt.startswith("#EXTM3U") or "#EXTINF" not in txt:
-        raise RuntimeError("unexpected playlist: %r" % txt[:80])
-    return txt
-
-
-def playlist(key):
-    cid = CHANNELS[key][0]
-    try:
-        return _check_playlist(fetch_playlist(live_url(cid)))
-    except Exception:
-        _cache.pop(cid, None)
-        return _check_playlist(fetch_playlist(live_url(cid)))
-
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
     def send(self, code, body, ctype="application/vnd.apple.mpegurl"):
         body = body.encode()
-        try:
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(body)
-        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
-            self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -166,27 +146,12 @@ class Handler(BaseHTTPRequestHandler):
                 '#EXTINF:-1 tvg-id="%s" group-title="上海频道",%s\n%s/playlist.m3u8?id=%s\n'
                 % (n, n, base, k) for k, (_, n) in CHANNELS.items())
             return self.send(200, body)
-        if key not in CHANNELS:
-            return self.send(404, "unknown id", "text/plain; charset=utf-8")
         if u.path == "/playlist.m3u8":
-            try:
-                body = playlist(key)
-            except Exception as e:
-                return self.send(502, "upstream error: %s" % e, "text/plain; charset=utf-8")
-            return self.send(200, body)
-        self.send(404, "not found", "text/plain; charset=utf-8")
-
-
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def handle_error(self, request, client_address):
-        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
-            return
-        super().handle_error(request, client_address)
+            return self.send(200, fetch_playlist(live_url(CHANNELS[key][0])))
+        self.send(404, "not found", "text/plain")
 
 
 if __name__ == "__main__":
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8080
-    print("服务已启动: http://127.0.0.1:%d/live.m3u8" % port)
-    Server(("127.0.0.1", port), Handler).serve_forever()
+    print("看看新闻直播代理已启动: http://127.0.0.1:%d/live.m3u8" % port)
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
