@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-天翼超高清 (tv189) 直播本地代理 —— https://h5.nty.tv189.com
+天翼超高清直播本地代理 —— https://h5.nty.tv189.com
 
     python tysx.py                启动，默认 8080
     python tysx.py --port 8099    指定端口
@@ -86,38 +86,22 @@ def signed_url(path, params=None):
     return HOST + path + "?" + urllib.parse.urlencode(data)
 
 
-def _open(req, tries=3):
-    for i in range(tries):
-        try:
-            return OPENER.open(req, timeout=15)
-        except urllib.error.HTTPError as e:
-            if e.code == 427 and i < tries - 1:
-                time.sleep(1.0 * (i + 1))
-                continue
-            raise
+def _open(req):
+    return OPENER.open(req, timeout=15)
 
 
 def auth_play(live_id):
-    headers = dict(API_HEADERS)
-    headers["Cookie"] = "c_t_id=" + C_T_ID
+    headers = dict(API_HEADERS, Cookie="c_t_id=" + C_T_ID)
     resp = _open(urllib.request.Request(signed_url(PLAY_API, {"contentId": live_id}), headers=headers))
-    try:
-        j = json.loads(resp.read().decode("utf-8", "ignore"))
-    finally:
-        resp.close()
+    j = json.loads(resp.read().decode("utf-8", "ignore"))
+    resp.close()
     if j.get("code") != 0:
         raise RuntimeError("authPlayLive code=%s msg=%s" % (j.get("code"), j.get("msg")))
     videos = ((j.get("info") or {}).get("videoInfo") or {}).get("videos") or []
     best = next((v for v in videos if v.get("quality") == "PAD-D"), videos[0] if videos else None)
     url = (best or {}).get("playUrl") or ""
-    if not url:
-        raise RuntimeError("authPlayLive no playUrl")
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-    try:
-        exp = int(q["t"][0], 16)
-    except Exception:
-        exp = time.time() + 3600
-    return url, exp
+    return url, int(q["t"][0], 16)
 
 
 _cache = {}
@@ -132,18 +116,14 @@ def live_url(key):
     return url
 
 
-def fetch_playlist(url, depth=0):
-    if depth > 4:
-        raise RuntimeError("playlist too deep")
+def fetch_playlist(url):
     resp = _open(urllib.request.Request(url, headers=CDN_HEADERS))
-    try:
-        final = resp.geturl() or url
-        body = resp.read().decode("utf-8", "ignore")
-    finally:
-        resp.close()
+    final = resp.geturl() or url
+    body = resp.read().decode("utf-8", "ignore")
+    resp.close()
     stripped = body.strip()
     if stripped.startswith("http"):
-        return fetch_playlist(stripped.splitlines()[0].strip(), depth + 1)
+        return fetch_playlist(stripped.splitlines()[0].strip())
     out, lines, i = [], stripped.splitlines(), 0
     while i < len(lines):
         line = lines[i].strip()
@@ -152,7 +132,7 @@ def fetch_playlist(url, depth=0):
             while i < len(lines) and (not lines[i].strip() or lines[i].strip().startswith("#")):
                 i += 1
             if i < len(lines):
-                return fetch_playlist(urllib.parse.urljoin(final, lines[i].strip()), depth + 1)
+                return fetch_playlist(urllib.parse.urljoin(final, lines[i].strip()))
         elif line.startswith("#EXTINF"):
             nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
             out += [line, urllib.parse.urljoin(final, nxt)]
@@ -163,35 +143,18 @@ def fetch_playlist(url, depth=0):
     return "\n".join(out)
 
 
-def _check_playlist(txt):
-    if not txt.startswith("#EXTM3U") or "#EXTINF" not in txt:
-        raise RuntimeError("unexpected playlist: %r" % txt[:80])
-    return txt
-
-
-def playlist(key):
-    try:
-        return _check_playlist(fetch_playlist(live_url(key)))
-    except Exception:
-        _cache.pop(key, None)
-        return _check_playlist(fetch_playlist(live_url(key)))
-
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
     def send(self, code, body, ctype="application/vnd.apple.mpegurl"):
         body = body.encode("utf-8")
-        try:
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(body)
-        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
-            self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -203,27 +166,12 @@ class Handler(BaseHTTPRequestHandler):
                 '#EXTINF:-1 tvg-id="%s" group-title="天翼-%s",%s\n%s/playlist.m3u8?id=%s\n'
                 % (k, g, n, base, k) for k, (_, n, g) in CHANNELS.items())
             return self.send(200, body)
-        if key not in CHANNELS:
-            return self.send(404, "unknown id", "text/plain; charset=utf-8")
         if u.path == "/playlist.m3u8":
-            try:
-                body = playlist(key)
-            except Exception as e:
-                return self.send(502, "upstream error: %s" % e, "text/plain; charset=utf-8")
-            return self.send(200, body)
+            return self.send(200, fetch_playlist(live_url(key)))
         self.send(404, "not found", "text/plain; charset=utf-8")
-
-
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def handle_error(self, request, client_address):
-        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
-            return
-        super().handle_error(request, client_address)
 
 
 if __name__ == "__main__":
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8080
     print("天翼超高清直播代理已启动: http://127.0.0.1:%d/live.m3u8" % port, flush=True)
-    Server(("127.0.0.1", port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
