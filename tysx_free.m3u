@@ -1,0 +1,49 @@
+#EXTM3U
+#EXTINF:-1 tvg-id="jsws" group-title="天翼-卫视",江苏卫视
+http://by4.nty.tv189.cn/live/tm-xpjs-4000k.m3u8
+#EXTINF:-1 tvg-id="dfws" group-title="天翼-卫视",东方卫视
+http://by4.nty.tv189.cn/live/tm-xpdfws-4000k.m3u8
+#EXTINF:-1 tvg-id="gdws" group-title="天翼-卫视",广东卫视
+http://by4.nty.tv189.cn/live/tm-ysgdws-4000k.m3u8
+#EXTINF:-1 tvg-id="jxws" group-title="天翼-卫视",江西卫视
+http://by4.nty.tv189.cn/live/tm-ysjxws-4000k.m3u8
+#EXTINF:-1 tvg-id="jlws" group-title="天翼-卫视",吉林卫视
+http://by4.nty.tv189.cn/live/tm-ysjlws-4000k.m3u8
+#EXTINF:-1 tvg-id="lnws" group-title="天翼-卫视",辽宁卫视
+http://by4.nty.tv189.cn/live/tm-dxlnws-4000k.m3u8
+#EXTINF:-1 tvg-id="hljws" group-title="天翼-卫视",黑龙江卫视
+http://by4.nty.tv189.cn/live/tm-xphljws-4000k.m3u8
+#EXTINF:-1 tvg-id="hubws" group-title="天翼-卫视",湖北卫视
+http://by4.nty.tv189.cn/live/tm-dxhbws-4000k.m3u8
+#EXTINF:-1 tvg-id="hnws" group-title="天翼-卫视",河南卫视
+http://by4.nty.tv189.cn/live/tm-dxhenanws-4000k.m3u8
+#EXTINF:-1 tvg-id="dnws" group-title="天翼-卫视",东南卫视
+http://by4.nty.tv189.cn/live/tm-dxdnws-4000k.m3u8
+#EXTINF:-1 tvg-id="haiws" group-title="天翼-卫视",海南卫视
+http://by4.nty.tv189.cn/live/tm-yshnws-4000k.m3u8
+#EXTINF:-1 tvg-id="cqws" group-title="天翼-卫视",重庆卫视
+http://by4.nty.tv189.cn/live/tm-xpcqws-4000k.m3u8
+#EXTINF:-1 tvg-id="sxws" group-title="天翼-卫视",陕西卫视
+http://by4.nty.tv189.cn/live/tm-yssxws-4000k.m3u8
+#EXTINF:-1 tvg-id="qhws" group-title="天翼-卫视",青海卫视
+http://by4.nty.tv189.cn/live/tm-dxqhaiws-4000k.m3u8
+#EXTINF:-1 tvg-id="xzws" group-title="天翼-卫视",西藏卫视
+http://by4.nty.tv189.cn/live/tm-dxxzws-4000k.m3u8
+#EXTINF:-1 tvg-id="xjws" group-title="天翼-卫视",新疆卫视
+http://by4.nty.tv189.cn/live/tm-dxxjws-4000k.m3u8
+#EXTINF:-1 tvg-id="btws" group-title="天翼-卫视",兵团卫视
+http://by4.nty.tv189.cn/live/tm-ysbtws-4000k.m3u8
+#EXTINF:-1 tvg-id="nxws" group-title="天翼-卫视",宁夏卫视
+http://by4.nty.tv189.cn/live/tm-ysnxws-4000k.m3u8
+#EXTINF:-1 tvg-id="hxws" group-title="天翼-卫视",海峡卫视
+http://by4.nty.tv189.cn/live/tm-xphxws-4000k.m3u8
+#EXTINF:-1 tvg-id="cetv1" group-title="天翼-教育",CETV1
+http://by4.nty.tv189.cn/live/tm-yszgjy1-500k.m3u8
+#EXTINF:-1 tvg-id="cetv2" group-title="天翼-教育",CETV2
+http://by4.nty.tv189.cn/live/tm-yszgjy2-500k.m3u8
+#EXTINF:-1 tvg-id="cetv4" group-title="天翼-教育",CETV4
+http://by4.nty.tv189.cn/live/tm-yszgjy4-500k.m3u8
+#EXTINF:-1 tvg-id="jjkt" group-title="天翼-其他",嘉佳卡通
+http://by4.nty.tv189.cn/live/tm-xpjjktws-2000k.m3u8
+#EXTINF:-1 tvg-id="shxwzh" group-title="天翼-生活",上海新闻综合
+http://by4.nty.tv189.cn/live/tm-xpxwzhws-2000k.m3u8
