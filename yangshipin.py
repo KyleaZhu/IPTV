@@ -9,7 +9,6 @@
 
 服务接口:
     /live.m3u8               全部频道，含菁彩声频道
-    /playlist.m3u8?id=cctv1  单频道
 
 原理: 复现 APP 的 cKey 签名，把平台号、时间戳、guid、频道号等字段拼成二进制包，
 先做一次 TEA 加密生成 guard，再整包做 TEA 加密并异或得到 cKey；带着 cKey、
@@ -280,18 +279,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        key = urllib.parse.parse_qs(u.query).get("id", ["cctv1"])[0]
+        qs = urllib.parse.parse_qs(u.query)
         if u.path == "/live.m3u8":
+            if "id" in qs:
+                try:
+                    return self.send(200, fetch_playlist(qs["id"][0], self.headers["Host"]))
+                except Exception:
+                    return self.send(502, "# failed\n")
             base = "http://" + self.headers["Host"]
             body = "#EXTM3U\n" + "".join(
-                '#EXTINF:-1 tvg-id="%s" group-title="%s",%s\n%s/playlist.m3u8?id=%s\n'
+                '#EXTINF:-1 tvg-id="%s" group-title="%s",%s\n%s/live.m3u8?id=%s\n'
                 % (k, g, n, base, k) for k, (n, g, _, _) in CHANNELS.items())
             return self.send(200, body)
-        if u.path == "/playlist.m3u8":
-            try:
-                return self.send(200, fetch_playlist(key, self.headers["Host"]))
-            except Exception:
-                return self.send(502, "# failed\n")
         if u.path.startswith("/seg/"):
             _, _, k, name = u.path.split("/", 3)
             if u.query:
