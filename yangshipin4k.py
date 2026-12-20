@@ -7,9 +7,7 @@
     python yangshipin_4k.py --port 8080              指定端口
 
 服务接口:
-    /cctv4k.m3u8         CCTV-4K 超高清
-    /cctv8k.m3u8         CCTV-8K
-    /cctv164k.m3u8       CCTV-16 4K
+    /live.m3u8               全部频道
 
 原理: 手机 APP 的 bkliveinfo 接口只下发 1080P H.264，真 4K 只在投屏助手 TV 端的
 设备协议里。脚本生成一台虚拟 8K 电视（Sony XR-75Z9J，7680-4320-260 屏参），
@@ -716,14 +714,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
         client = self.server.client
         parsed = urllib.parse.urlsplit(self.path)
         path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
-        if path == "/seg":
+        if path == "/live.m3u8":
+            if "id" in query:
+                self.playlist(client, query["id"][0])
+            else:
+                self.live()
+        elif path == "/seg":
             self.segment(client, query)
         elif path == "/media.m3u8":
             self.nested(client, query)
-        elif path in ("/cctv4k.m3u8", "/cctv8k.m3u8", "/cctv164k.m3u8"):
-            self.playlist(client, path[1:-5])
         else:
             self.text(404, "not found\n")
+
+    def live(self):
+        origin = self.origin
+        body = "#EXTM3U\n" + "".join(
+            '#EXTINF:-1 tvg-id="%s" group-title="%s",%s\n%s/live.m3u8?id=%s\n'
+            % (k, g, n, origin, k) for k, (_, n, g) in CHANNELS.items())
+        self.send(200, body)
 
     def playlist(self, client, channel):
         stream = client.resolve(channel)
@@ -751,5 +759,5 @@ if __name__ == "__main__":
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8080
     server = ProxyServer(("127.0.0.1", port), ProxyHandler)
     server.client = Ysp4k()
-    print("央视频 4K 直播代理已启动: http://127.0.0.1:%d/cctv4k.m3u8" % port, flush=True)
+    print("央视频 4K 直播代理已启动: http://127.0.0.1:%d/live.m3u8" % port, flush=True)
     server.serve_forever()
