@@ -8,7 +8,6 @@
 
 服务接口:
     /live.m3u8              全部频道
-    /playlist.m3u8?id=wxty  单频道
 
 原理: 接口请求需双重 md5 签名，先按参数名排序拼接并追加密钥做一次 md5，
 再把结果做一次 md5；live_address 由服务端私钥加密，用同一把公钥做 RSA
@@ -139,15 +138,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        key = urllib.parse.parse_qs(u.query).get("id", ["wxty"])[0]
+        qs = urllib.parse.parse_qs(u.query)
         if u.path == "/live.m3u8":
+            if "id" in qs:
+                return self.send(200, fetch_playlist(live_url(CHANNELS[qs["id"][0]][0])))
             base = "http://" + self.headers["Host"]
             body = "#EXTM3U\n" + "".join(
-                '#EXTINF:-1 tvg-id="%s" group-title="上海频道",%s\n%s/playlist.m3u8?id=%s\n'
+                '#EXTINF:-1 tvg-id="%s" group-title="上海频道",%s\n%s/live.m3u8?id=%s\n'
                 % (n, n, base, k) for k, (_, n) in CHANNELS.items())
             return self.send(200, body)
-        if u.path == "/playlist.m3u8":
-            return self.send(200, fetch_playlist(live_url(CHANNELS[key][0])))
         self.send(404, "not found", "text/plain")
 
 
