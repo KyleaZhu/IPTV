@@ -4,11 +4,10 @@
 天翼超高清直播本地代理 —— https://h5.nty.tv189.com
 
     python tysx.py                启动，默认 8080
-    python tysx.py --port 8099    指定端口
+    python tysx.py --port 8080    指定端口
 
 服务接口:
     /live.m3u8              全部频道
-    /playlist.m3u8?id=dfws  单频道
 
 原理: 读取脚本开头 C_T_ID 作为登录 Cookie 调 authPlayLive 接口，请求参数
 需按 H5 规则签名，用 cltrid、cltts 与 cltkey 三个参数校验；返回 4 小时
@@ -159,15 +158,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        key = qs.get("id", ["dfws"])[0]
         if u.path == "/live.m3u8":
+            if "id" in qs:
+                return self.send(200, fetch_playlist(live_url(qs["id"][0])))
             base = "http://" + self.headers["Host"]
             body = "#EXTM3U\n" + "".join(
-                '#EXTINF:-1 tvg-id="%s" group-title="天翼-%s",%s\n%s/playlist.m3u8?id=%s\n'
+                '#EXTINF:-1 tvg-id="%s" group-title="天翼-%s",%s\n%s/live.m3u8?id=%s\n'
                 % (k, g, n, base, k) for k, (_, n, g) in CHANNELS.items())
             return self.send(200, body)
-        if u.path == "/playlist.m3u8":
-            return self.send(200, fetch_playlist(live_url(key)))
         self.send(404, "not found", "text/plain; charset=utf-8")
 
 
