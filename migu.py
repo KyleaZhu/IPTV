@@ -4,11 +4,10 @@
 咪咕视频直播本地代理 —— 免登录最高 720P
 
     python migu.py               启动，默认 8080
-    python migu.py --port 8099   指定端口
+    python migu.py --port 8080   指定端口
 
 服务接口:
     /live.m3u8               全部频道
-    /playlist.m3u8?id=dfws   单频道
 
 原理: playurl 接口需要 md5 双重签名并携带 Android 端请求头；返回的 m3u8
 链接还必须追加 ddCalcu 与 sv=10004&ct=android 参数，否则 CDN 拒绝。
@@ -219,15 +218,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        key = qs.get("id", ["dfws"])[0]
         if u.path == "/live.m3u8":
+            if "id" in qs:
+                return self.send(200, fetch_playlist(live_url(qs["id"][0])))
             base = "http://" + self.headers["Host"]
             body = "#EXTM3U\n" + "".join(
-                '#EXTINF:-1 tvg-id="%s" group-title="咪咕-%s",%s\n%s/playlist.m3u8?id=%s\n'
+                '#EXTINF:-1 tvg-id="%s" group-title="咪咕-%s",%s\n%s/live.m3u8?id=%s\n'
                 % (k, g, n, base, k) for k, (_, n, g) in CHANNELS.items())
             return self.send(200, body)
-        if u.path == "/playlist.m3u8":
-            return self.send(200, fetch_playlist(live_url(key)))
         self.send(404, "not found", "text/plain; charset=utf-8")
 
 
