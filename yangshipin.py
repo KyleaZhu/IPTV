@@ -4,8 +4,8 @@
 央视频 APP 直播本地代理 —— 免登录 1080P，共 61 个频道：央视 21 + CGTN 6 + 卫视 32 + CETV-1/国学
 另含 24 个频道的「蓝光菁彩声」：H.264 1080P + AV3A 音轨
 
-    python yangshipin_app.py               启动，默认 8090
-    python yangshipin_app.py --port 8099   指定端口
+    python yangshipin_app.py               启动，默认 8080
+    python yangshipin_app.py --port 8080   指定端口
 
 服务接口:
     /live.m3u8               全部频道，含菁彩声频道
@@ -304,6 +304,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8090
+    port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8080
     print("央视频直播代理已启动: http://127.0.0.1:%d/live.m3u8" % port, flush=True)
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
