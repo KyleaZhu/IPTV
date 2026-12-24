@@ -1,8 +1,8 @@
 """今视频(江西广播电视台)APP 直播代理
 
 用法:
-    python jinshipin_noseg.py               启动，默认 8080
-    python jinshipin_noseg.py --port 8099   指定端口
+    python jinshipin.py               启动，默认 8080
+    python jinshipin.py --port 8099   指定端口
 
 服务接口:
     /live.m3u8               全部频道
