@@ -1,12 +1,11 @@
-"""今视频(江西广播电视台)APP 直播代理（直连版，无 /seg 分片转发）
+"""今视频(江西广播电视台)APP 直播代理
 
 用法:
     python jinshipin_noseg.py               启动，默认 8080
     python jinshipin_noseg.py --port 8099   指定端口
 
 服务接口:
-    /live.m3u8               全部频道（9 个省级 + 11 个地市）
-    /live.m3u8?id=<key>      单频道（返回的切片地址直接指向 CDN）
+    /live.m3u8               全部频道
 
 原理: 走 APP 官方接口链路——
     1. 设备登记 POST /api/auth/visitor
@@ -121,7 +120,6 @@ def activate_device(device_id):
 
 
 def get_device():
-    """每次启动生成一个新设备（不落地）：登记 + 激活后仅在内存中使用。"""
     dev = secrets.token_hex(20).upper()
     register_visitor(dev)
     activate_device(dev)
@@ -129,7 +127,6 @@ def get_device():
 
 
 def fetch_authinfo(device_id):
-    """GET /api/media/report 拿到 base64+XOR(0x6e) 的 aeskey-iv-appkey。"""
     st, body = _request(BASE + "/api/media/report?device=" + device_id, _api_headers(device_id))
     try:
         j = json.loads(body.decode("utf-8"))
@@ -146,9 +143,7 @@ def fetch_channel(channel_id, device_id):
 
 
 def fetch_media_token(authinfo, device_id):
-    """调一次 /api/media/auth，返回 (t, d, uuid)。"""
-    parts = authinfo.split("-")
-    key, iv, appkey = parts[0], parts[1], parts[2]
+    key, iv, appkey = authinfo.split("-")
     ms = int(time.time() * 1000)
     sec = ms // 1000
     token = hashlib.md5(("com.sobey.cloud.view.jiangxiandroidjxntv" + str(ms)).encode()).hexdigest()
@@ -169,14 +164,12 @@ def fetch_media_token(authinfo, device_id):
     if st != 200:
         raise RuntimeError("media/auth HTTP %s: %s" % (st, body[:200]))
     j = json.loads(body.decode("utf-8"))
-    # 用纯 Python 的 AES-128-CBC 解密 data 字段，避免依赖 pycryptodome
     pt = _aes_cbc_decrypt(key.encode(), iv.encode(), base64.b64decode(j["data"]))
     pt = pt[:-pt[-1]]
     uuid = json.loads(pt.decode("utf-8"))["token"]
     return str(j["t"]), str(j["d"]), uuid
 
 
-# ---- 纯 Python AES-128 解密（CBC + PKCS7）----
 _SBOX = [0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
          0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
          0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
@@ -226,14 +219,12 @@ def _aes128_decrypt_block(block, rkeys):
     for i in range(16):
         s[i] ^= rk[i]
     for r in range(9, -1, -1):
-        # InvShiftRows
         s = [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11],
              s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]]
         s = [_INV_SBOX[x] for x in s]
         rk = rkeys[r]
         s = [s[i] ^ rk[i] for i in range(16)]
         if r:
-            # InvMixColumns
             n = s[:]
             for c in range(4):
                 a0, a1, a2, a3 = n[4 * c:4 * c + 4]
@@ -268,7 +259,6 @@ class TokenManager:
         with self.lock:
             fresh = self.token is not None and time.time() - self.issued_at < TOKEN_TTL
             if force:
-                # 同一次失败后并发进来的线程：别的线程已刷新过就直接复用
                 if self.token is not None and self.issued_at >= since:
                     return self.t, self.d, self.token
             elif fresh:
@@ -287,10 +277,9 @@ def build_live_url(base_url, auth_type, t, d, token):
 
 
 def fetch_playlist(info, tokens):
-    """取频道 m3u8，把切片相对路径拼成 CDN 绝对地址直接返回。失败返回 (status, None)。"""
     start = time.time()
     for attempt in (0, 1):
-        t, d, tok = tokens.get(force=(attempt == 1), since=start)
+        t, d, tok = tokens.get(force=attempt == 1, since=start)
         url = build_live_url(info["playUrl"], info.get("authType", 1), t, d, tok)
         req = urllib.request.Request(url, headers={"User-Agent": UA_PLAYER, "Accept": "*/*"})
         try:
@@ -305,48 +294,41 @@ def fetch_playlist(info, tokens):
         except Exception:
             return 502, None
 
-    out = []
+    lines = []
     for line in text.splitlines():
         line = line.strip()
-        if not line:
-            continue
-        if line.startswith("#"):
-            out.append(line)
-        else:
-            out.append(urllib.parse.urljoin(final, line))
-    return 200, "\n".join(out) + "\n"
+        if line:
+            lines.append(line if line.startswith("#") else urllib.parse.urljoin(final, line))
+    return 200, "\n".join(lines) + "\n"
 
 
 class State:
     device = ""
-    authinfo = ""
     tokens = None
-    channels = []      # [(key, cid, name, group, detail), ...]
-    channel_map = {}   # key -> info dict
+    channels = []
+    channel_map = {}
 
 
 def load_state():
     State.device = get_device()
-    State.authinfo = fetch_authinfo(State.device)
-    State.tokens = TokenManager(State.authinfo, State.device)
+    State.tokens = TokenManager(fetch_authinfo(State.device), State.device)
     State.channels = []
     State.channel_map = {}
-    groups = [("今视频-江西广电", PROVINCE), ("今视频-江西地市", CITY)]
-    for group, items in groups:
+    for group, items in (("今视频-江西广电", PROVINCE), ("今视频-江西地市", CITY)):
         for key, cid, fallback in items:
             try:
                 detail = fetch_channel(cid, State.device)
             except Exception as e:
                 print("频道 %s(%d) 获取失败，已跳过: %s" % (fallback, cid, e), flush=True)
                 continue
-            name = detail.get("channelName") or fallback
-            info = {"key": key, "cid": cid, "name": name, "group": group, "detail": detail,
-                    "playUrl": detail["playUrl"], "authType": detail.get("authType", 1)}
+            info = {"key": key, "name": detail.get("channelName") or fallback,
+                    "group": group, "playUrl": detail["playUrl"],
+                    "authType": detail.get("authType", 1)}
             State.channels.append(info)
             State.channel_map[key] = info
     if not State.channels:
         raise RuntimeError("未获取到任何频道")
-    State.tokens.get()  # 启动时先签发一次 token
+    State.tokens.get()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -390,5 +372,4 @@ if __name__ == "__main__":
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8080
     load_state()
     print("今视频直播代理已启动: http://127.0.0.1:%d/live.m3u8" % port, flush=True)
-    print("设备: %s  频道: %d" % (State.device, len(State.channels)), flush=True)
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
