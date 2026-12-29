@@ -9,26 +9,24 @@
 服务接口:
     /live.m3u8               全部频道
 
-风控要点（APK 实证 + 实测）:
+风控:
   1. 不是只调 app/start 就能拿流。TV 端启动时会依次上报并预热：
      collect(app_start_d1) -> dictionary -> app/start -> app 事件 -> page 事件
      -> cloud get/register -> device_info -> heartbeat -> index -> drm/version config，
-     缺了这条行为链，live/v1/01 会直接返回 HTTP 400（这也解释了大量“裸请求”脚本过不了风控）。
-  2. live/v1/02 的 body 是 {"guid": AES-GCM(session_key, "")}（空串密文）。
+     缺了这条行为链，live/v1/01 会直接返回 HTTP 400。
+  2. live/v1/02 的 body 是 {"guid": AES-GCM(session_key, "")}。
      实测同一设备传加密后的 cloud_guid 反而 400（边缘返回静态 {"result":"400"}），
-     代码里保留空串失败后回退 cloud_guid 的双路。
+     所以只发空串密文这一路。
   3. 风控是“按设备身份”记账的：一台设备换到一条链接后，再用它调 live/v1/01 会 400，
      而且被拒过的身份以后一直 400。本脚本固定使用同一台 TV 设备身份，不做重置/轮换，
      也不做任何主动等待/冷却，接口 4xx 直接报错交给调用方判断。不要部署在 VPS/机房 IP 上。
+     链接拿到后永久缓存，live/v1/01 成功后结果暂存，后续步骤重试不再消耗额度。
   4. X-Fingerprint = sha256(sha256(AK + X-Uid + ts_ms + 当日0点毫秒))，
      app/start 的 X-Timestamp 必须等于该 ts_ms；X-Fingerprint 前 32 位即
      app/start 响应 data.key 的 AES-256-GCM 密钥。
   5. X-Uid = SHA1(android_id | UUID(hash(build串), hash(model)))；UID 头是 android_id；
      CtvitHttp 的 JSON POST 不带 appcommon，表单类请求（VDN getstream）表单里带
      appcommon={adid:android_id, av, an, ap:"cctv_app_tv"}。
-所有代码都在本文件内完成，AES-256-GCM 与 RSA-OAEP-SHA256 也由内置纯 Python
-实现，只用标准库。分片改写为 /proxy.ts?ts=<base64url(JSON{u:url,h:签名头})>，
-由本脚本带着签名头转发，播放器不需要发任何特殊请求头。
 """
 import base64
 import binascii
@@ -448,16 +446,15 @@ class Stream:
 
 
 class BlockedError(RuntimeError):
-    """设备身份被风控（app/start、live/v1/01、live/v1/02 4xx 或 VDN 内部错误）。"""
+    """设备身份被风控"""
 
 
 class Ysp4k:
     def __init__(self, app_channel=APP_CHANNEL, version=VERSION, rate=RATE,
-                 ttl=300.0, timeout=15.0):
+                 timeout=15.0):
         self.app_channel = app_channel
         self.version = version
         self.rate = rate
-        self.ttl = max(ttl, 0.0)
         self.timeout = timeout
         self.lock = threading.RLock()
         handlers = [
@@ -466,6 +463,8 @@ class Ysp4k:
         ]
         self.opener = urllib.request.build_opener(*handlers)
         self.streams = {}
+        # live/v1/01 成功但后续步骤失败时暂存，重试直接复用，避免再调一次 live/v1/01
+        self.pending = {}
         self._init_device()
 
     # ------------------------------------------------------------------ 设备身份
@@ -766,6 +765,9 @@ class Ysp4k:
     def bootstrap(self):
         """完整走一遍 TV 端冷启动行为链，任何一步顺序错/缺失都可能被风控判为机器人。"""
         with self.lock:
+            # 先清空会话状态：中途失败不会留下半成品会话导致后续跳过 bootstrap
+            self.session_key = ""
+            self.xfp = ""
             self.cloud_guid = ""
             page_session_id = str(uuid.uuid4())
             self.collect_report({"key": "app_start_d1",
@@ -800,9 +802,9 @@ class Ysp4k:
                 return
             try:
                 self.bootstrap()
-                print("预热完成: 设备会话已就绪（首个频道无需再等启动链）", flush=True)
+                print("预热完成: 设备会话已就绪", flush=True)
             except Exception as exc:
-                print("预热失败: %s（首次请求时会重试）" % short_text(str(exc), 120), flush=True)
+                print("预热失败: %s" % short_text(str(exc), 120), flush=True)
 
     # ------------------------------------------------------------------ 业务接口
     def live_v1_01(self, live_id):
@@ -835,24 +837,19 @@ class Ysp4k:
 
     def live_v1_02(self):
         # 实测：body {"guid": AES-GCM(session_key, "")}（空串的密文）返回 200 + appSecret；
-        # 同一设备紧接着传加密后的 CLOUD_GUID 却 400（边缘静态 {"result":"400"}）。
-        # 这里先发空串密文，失败再退回加密 cloud_guid，两种都失败才判设备被拒。
-        last = ""
-        for plain in ("", self.cloud_guid or ""):
-            body = {"guid": gcm_encrypt_b64(plain, self.session_key)}
-            status, _h, raw, _u = self.post_json(LIVE_V1_02, body)
-            if 200 <= status < 300:
-                value = self._json(raw) or {}
-                data = value.get("data") or {}
-                encrypted = data.get("appSecret") or data.get("app_secret") or ""
-                if encrypted:
-                    return gcm_decrypt_b64(encrypted, self.session_key)
-                last = "未返回 appSecret: " + short_text(raw)
-                continue
-            last = "HTTP %d: %s" % (status, short_text(raw))
-            if not 400 <= status < 500:
-                break
-        raise BlockedError("live/v1/02 失败: " + last)
+        # 同一设备紧接着传加密后的 CLOUD_GUID 却 400（边缘静态 {"result":"400"}），不再尝试。
+        body = {"guid": gcm_encrypt_b64("", self.session_key)}
+        status, _h, raw, _u = self.post_json(LIVE_V1_02, body)
+        if 200 <= status < 300:
+            value = self._json(raw) or {}
+            data = value.get("data") or {}
+            encrypted = data.get("appSecret") or data.get("app_secret") or ""
+            if not encrypted:
+                raise RuntimeError("live/v1/02 未返回 appSecret: %s" % short_text(raw))
+            return gcm_decrypt_b64(encrypted, self.session_key)
+        if 400 <= status < 500:
+            raise BlockedError("live/v1/02 HTTP %d: %s" % (status, short_text(raw)))
+        raise RuntimeError("live/v1/02 HTTP %d: %s" % (status, short_text(raw)))
 
     def vdn_getstream(self, live_url, app_secret):
         rnd = "%08x-0000-%04x-0000-00000000%04x" % (
@@ -877,8 +874,10 @@ class Ysp4k:
     def resolve(self, channel):
         live_id, title, _group = CHANNELS[channel]
         with self.lock:
+            # 拿到过的链接永久复用：同一设备再调 live/v1/01 必 400，且上游链接自带
+            # wsSecret/wsTime 可长时间播放，不能按 TTL 过期重解析。
             cached = self.streams.get(channel)
-            if cached and time.time() - cached.resolved_at < self.ttl:
+            if cached:
                 return cached
             if not self.session_key:
                 self.bootstrap()
@@ -887,9 +886,13 @@ class Ysp4k:
             return stream
 
     def resolve_once(self, channel, title, live_id):
-        info = self.live_v1_01(live_id)
+        info = self.pending.get(channel)
+        if not info:
+            info = self.live_v1_01(live_id)
+            self.pending[channel] = info
         app_secret = self.live_v1_02()
         final_url, app_sign, rnd = self.vdn_getstream(info["url"], app_secret)
+        self.pending.pop(channel, None)
         return Stream(
             channel=channel, title=title, live_id=live_id, url=final_url,
             rate=info["rate"], rate_name=info["rate_name"],
@@ -1137,6 +1140,5 @@ if __name__ == "__main__":
     server = ProxyServer(("127.0.0.1", port), ProxyHandler)
     server.client = Ysp4k()
     print("央视频 4K 直播代理已启动: http://127.0.0.1:%d/live.m3u8" % port, flush=True)
-    if os.environ.get("YSP_PREWARM", "1") != "0":
-        threading.Thread(target=server.client.prewarm, daemon=True).start()
+    threading.Thread(target=server.client.prewarm, daemon=True).start()
     server.serve_forever()
