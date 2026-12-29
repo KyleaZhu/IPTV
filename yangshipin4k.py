@@ -9,24 +9,23 @@
 服务接口:
     /live.m3u8               全部频道
 
-风控:
-  1. 不是只调 app/start 就能拿流。TV 端启动时会依次上报并预热：
-     collect(app_start_d1) -> dictionary -> app/start -> app 事件 -> page 事件
-     -> cloud get/register -> device_info -> heartbeat -> index -> drm/version config，
-     缺了这条行为链，live/v1/01 会直接返回 HTTP 400。
-  2. live/v1/02 的 body 是 {"guid": AES-GCM(session_key, "")}。
-     实测同一设备传加密后的 cloud_guid 反而 400（边缘返回静态 {"result":"400"}），
-     所以只发空串密文这一路。
-  3. 风控是“按设备身份”记账的：一台设备换到一条链接后，再用它调 live/v1/01 会 400，
-     而且被拒过的身份以后一直 400。本脚本固定使用同一台 TV 设备身份，不做重置/轮换，
-     也不做任何主动等待/冷却，接口 4xx 直接报错交给调用方判断。不要部署在 VPS/机房 IP 上。
-     链接拿到后永久缓存，live/v1/01 成功后结果暂存，后续步骤重试不再消耗额度。
-  4. X-Fingerprint = sha256(sha256(AK + X-Uid + ts_ms + 当日0点毫秒))，
-     app/start 的 X-Timestamp 必须等于该 ts_ms；X-Fingerprint 前 32 位即
-     app/start 响应 data.key 的 AES-256-GCM 密钥。
-  5. X-Uid = SHA1(android_id | UUID(hash(build串), hash(model)))；UID 头是 android_id；
-     CtvitHttp 的 JSON POST 不带 appcommon，表单类请求（VDN getstream）表单里带
-     appcommon={adid:android_id, av, an, ap:"cctv_app_tv"}。
+原理:
+  1. 冷启动行为链决定会话能否建立。TV 端启动时依次上报并预热:
+     collect 上报 app_start_d1 -> dictionary -> app/start -> app 事件 -> page 事件
+     -> cloud get/register -> device_info -> heartbeat -> index -> drm/version config。
+     live/v1/01 只在完整链路走完且会话密钥有效时下发播放地址，缺步骤直接返回 HTTP 400。
+  2. 会话密钥来自 app/start 响应 data.key。X-Fingerprint 由 AK、X-Uid、毫秒时间戳与
+     当日零点毫秒依次拼接后连续两次 sha256 得到，前 32 位作为 AES-256-GCM 密钥解密
+     data.key；app/start 的 X-Timestamp 必须与参与计算的时间戳一致。
+  3. 设备身份由 android_id、mac 与机型画像派生。X-Uid 由 build 串与 model 的 Java 哈希
+     拼成 128 位 UUID，再与 android_id 拼接后做 SHA1；UID 头取 android_id。身份贯穿云端
+     注册、上报公共体与播放请求，全程保持一致。
+  4. 请求格式分两类。CtvitHttp 的 JSON POST 不带 appcommon，字段都放在请求体；
+     表单类请求如 VDN getstream 在表单里带 appcommon，含 adid、av、an、ap 四个字段。
+  5. live/v1/02 请求体为 {"guid": AES-GCM 加密的空串}，密钥是 session_key，返回加密的
+     appSecret。VDN getstream 的 APPSIGN 由 AK、appSecret 与 APPRANDOMSTR 拼接后做 md5。
+  6. 播放链接按设备与启动会话签发，自带 wsSecret/wsTime 签名参数，拿到后长期有效。
+     脚本固定使用同一套设备身份，解析结果在内存中复用，不按 TTL 过期重新解析。
 """
 import base64
 import binascii
@@ -34,7 +33,6 @@ import dataclasses
 import functools
 import gzip
 import hashlib
-import os
 import hmac
 import http.cookiejar
 import json
@@ -81,7 +79,7 @@ APP_CHANNEL = "CCTV"  # Manifest meta-data CCTV_TV_CHANNEL
 VERSION = "1.4.2"     # yspdstpzs versionName
 RATE = "36p"
 
-# key: (live_id, 名称, 分组)
+# key 对应 live_id、名称、分组
 CHANNELS = {
     "cctv4k": ("Live1767871224782105", "CCTV-4K 超高清", "央视频 4K"),
     "cctv8k": ("Live1688400593818102", "CCTV-8K", "央视频 4K"),
@@ -89,8 +87,8 @@ CHANNELS = {
 }
 
 
-# 场景：CCTV-4K/8K 真 4K 只在 TV 端高码率接口下发；固定使用这一个实测可用的 8K 电视型号，
-# 屏参/型号/版本要与指纹串自洽。
+# 原理: CCTV-4K/8K 真 4K 只在 TV 端高码率接口下发；设备画像取 8K 电视型号，
+# 屏参、型号、版本需要与指纹串自洽。
 TV = [
     {"brand": "Sony", "manufacturer": "Sony", "model": "XR-85Z9K", "report_model": "XR85Z9K", "hardware": "mt5895", "board": "mt5895", "version_id": "SONYTV.2022.XR_85Z9K", "screen_param": "7680-4320-280", "cast_model": "XR-85Z9K"},
 ]
@@ -143,7 +141,7 @@ def b64u_decode(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-# AES-256-GCM（纯 Python）
+# AES-256-GCM 纯 Python 实现
 def aes_key32(key_text):
     raw = key_text.encode("utf-8")[:32]
     return raw + b"\x00" * (32 - len(raw))
@@ -236,7 +234,7 @@ def _aes256_encrypt_block(key, block):
     return bytes(state)
 
 
-_GCM_R = 0xE1 << 120  # GF(2^128) 约简多项式 x^128 + x^7 + x^2 + x + 1
+_GCM_R = 0xE1 << 120  # GF 2^128 域约简多项式 x^128 + x^7 + x^2 + x + 1
 
 
 def _gf128_mul(x, y):
@@ -328,7 +326,7 @@ def gcm_encrypt_b64(plain_text, key_text):
     return base64.b64encode(nonce + cipher).decode("ascii")
 
 
-# RSA-OAEP-SHA256（纯 Python）
+# RSA-OAEP-SHA256 纯 Python 实现
 def _mgf1_sha256(seed, length):
     out = bytearray()
     counter = 0
@@ -436,13 +434,10 @@ def compute_x_fingerprint(x_uid, ts_ms):
 @dataclasses.dataclass
 class Stream:
     channel: str
-    title: str
-    live_id: str
     url: str
     rate: str
     rate_name: str
     headers: dict
-    resolved_at: float
 
 
 class BlockedError(RuntimeError):
@@ -532,7 +527,7 @@ class Ysp4k:
             return None
 
     def appcommon(self):
-        # 对应 APK CtvitHttpParams.params()：adid=android_id, av=版本, an=应用名, ap=cctv_app_tv
+        # 对应 APK CtvitHttpParams.params 的参数：adid=android_id, av=版本, an=应用名, ap=cctv_app_tv
         return json.dumps({"adid": self.profile["android_id"], "av": self.version,
                            "an": APP_NAME, "ap": APP_TYPE},
                           separators=(",", ":"), ensure_ascii=False)
@@ -763,37 +758,43 @@ class Ysp4k:
             raise RuntimeError("version config HTTP %d: %s" % (status, short_text(raw)))
 
     def bootstrap(self):
-        """完整走一遍 TV 端冷启动行为链，任何一步顺序错/缺失都可能被风控判为机器人。"""
+        """完整执行 TV 端冷启动行为链，步骤缺失或顺序错误都会导致会话建立失败。"""
         with self.lock:
-            # 先清空会话状态：中途失败不会留下半成品会话导致后续跳过 bootstrap
+            # 先清空会话状态，中途失败时整体回滚，避免留下半成品会话
             self.session_key = ""
             self.xfp = ""
             self.cloud_guid = ""
-            page_session_id = str(uuid.uuid4())
-            self.collect_report({"key": "app_start_d1",
-                                 "value": self.common_value(now_ms(), COLLECT_SDK_VERSION)})
-            self.dictionary_obtain()
-            self.app_start()
             try:
-                self.app_event()
-            except Exception:
-                pass
-            try:
-                self.page_flows(page_session_id)
-            except Exception:
-                pass
-            try:
-                self.cloud_guid = self.cloud_registration_flow() or ""
-            except Exception:
-                self.cloud_guid = ""
-            if self.cloud_guid:
+                page_session_id = str(uuid.uuid4())
+                self.collect_report({"key": "app_start_d1",
+                                     "value": self.common_value(now_ms(), COLLECT_SDK_VERSION)})
+                self.dictionary_obtain()
+                self.app_start()
                 try:
-                    self.device_info_report()
+                    self.app_event()
                 except Exception:
                     pass
-            self.heartbeat()
-            self.index_flow()
-            self.warmup()
+                try:
+                    self.page_flows(page_session_id)
+                except Exception:
+                    pass
+                try:
+                    self.cloud_guid = self.cloud_registration_flow() or ""
+                except Exception:
+                    self.cloud_guid = ""
+                if self.cloud_guid:
+                    try:
+                        self.device_info_report()
+                    except Exception:
+                        pass
+                self.heartbeat()
+                self.index_flow()
+                self.warmup()
+            except Exception:
+                self.session_key = ""
+                self.xfp = ""
+                self.cloud_guid = ""
+                raise
 
     def prewarm(self):
         """后台预热：启动链与频道无关，可在服务启动时提前跑完，首个请求只剩业务接口。"""
@@ -836,8 +837,8 @@ class Ysp4k:
         return {"url": url, "rate": video.get("rate", ""), "rate_name": video.get("rateName", "")}
 
     def live_v1_02(self):
-        # 实测：body {"guid": AES-GCM(session_key, "")}（空串的密文）返回 200 + appSecret；
-        # 同一设备紧接着传加密后的 CLOUD_GUID 却 400（边缘静态 {"result":"400"}），不再尝试。
+        # 原理: live/v1/02 的 guid 传空串的 AES-GCM 密文，服务端返回加密后的 appSecret；
+        # 同一会话传入其他值会被服务端拒绝并返回 HTTP 400，因此只保留空串这一种请求。
         body = {"guid": gcm_encrypt_b64("", self.session_key)}
         status, _h, raw, _u = self.post_json(LIVE_V1_02, body)
         if 200 <= status < 300:
@@ -857,7 +858,7 @@ class Ysp4k:
         app_sign = md5_hex("%s%s%s" % (AK, app_secret, rnd))
         headers = self.make_headers("application/x-www-form-urlencoded")
         headers.update({"APPID": AK, "APPSIGN": app_sign, "APPRANDOMSTR": rnd})
-        # 表单两字段与 APK 一致：公共参数 appcommon + url（CtvitHttpParams 的 appcommon 会并入 FieldMap）
+        # 表单两字段与 APK 一致：公共参数 appcommon 与 url 合并进 FieldMap
         form = urllib.parse.urlencode([("appcommon", self.appcommon()), ("url", live_url)]).encode("utf-8")
         status, _h, raw, _u = self.request("POST", VDN_GETSTREAM, headers, form)
         if 400 <= status < 500:
@@ -872,20 +873,20 @@ class Ysp4k:
 
     # ------------------------------------------------------------------ 解析与缓存
     def resolve(self, channel):
-        live_id, title, _group = CHANNELS[channel]
+        live_id, _title, _group = CHANNELS[channel]
         with self.lock:
-            # 拿到过的链接永久复用：同一设备再调 live/v1/01 必 400，且上游链接自带
-            # wsSecret/wsTime 可长时间播放，不能按 TTL 过期重解析。
+            # 原理: 播放链接与设备身份及启动会话绑定，访问分片时还需携带本轮生成的签名头，
+            # 因此解析结果在内存中长期复用，不按 TTL 过期重新解析。
             cached = self.streams.get(channel)
             if cached:
                 return cached
             if not self.session_key:
                 self.bootstrap()
-            stream = self.resolve_once(channel, title, live_id)
+            stream = self.resolve_once(channel, live_id)
             self.streams[channel] = stream
             return stream
 
-    def resolve_once(self, channel, title, live_id):
+    def resolve_once(self, channel, live_id):
         info = self.pending.get(channel)
         if not info:
             info = self.live_v1_01(live_id)
@@ -894,7 +895,7 @@ class Ysp4k:
         final_url, app_sign, rnd = self.vdn_getstream(info["url"], app_secret)
         self.pending.pop(channel, None)
         return Stream(
-            channel=channel, title=title, live_id=live_id, url=final_url,
+            channel=channel, url=final_url,
             rate=info["rate"], rate_name=info["rate_name"],
             headers={
                 "UID": self.profile["android_id"],
@@ -904,31 +905,7 @@ class Ysp4k:
                 "APPRANDOMSTR": rnd,
                 "APPSIGN": app_sign,
             },
-            resolved_at=time.time(),
         )
-
-    def playback_headers_for(self, target_url):
-        """给 /proxy.ts 用：按分片 URL 归属的频道找回当时换链接的签名头。"""
-        parsed = urllib.parse.urlsplit(target_url)
-        host = (parsed.hostname or "").lower()
-        path = parsed.path
-        with self.lock:
-            same_host = None
-            for stream in self.streams.values():
-                sp = urllib.parse.urlsplit(stream.url)
-                if (sp.hostname or "").lower() != host:
-                    continue
-                prefix = sp.path[:-len(".m3u8")] if sp.path.lower().endswith(".m3u8") else sp.path
-                if prefix and path.startswith(prefix):
-                    return dict(stream.headers)
-                if same_host is None:
-                    same_host = dict(stream.headers)
-            if same_host is not None:
-                return same_host
-            uid = self.profile["android_id"]
-        if "liveali" in host or "liveten" in host:
-            raise RuntimeError("缺少该 CDN 主机的签名播放头（链接可能已过期）")
-        return {"UID": uid, "APPID": AK, "Referer": "api.cctv.cn", "User-Agent": APP_TYPE}
 
     def fetch_playlist_text(self, stream):
         parsed = urllib.parse.urlsplit(stream.url)
@@ -1010,10 +987,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return "http://" + self.headers["Host"]
 
     def rewrite(self, text, final_url, headers=None):
-        """把 m3u8 里的分片改写为 /proxy.ts?ts=<base64url(JSON{u:url,h:签名头})>。
+        """把 m3u8 里的分片改写为 /proxy.ts?ts=xxx，xxx 为 base64url 编码的 JSON token。
 
-        token 内嵌该分片要用的签名头（UID/APPID/APPRANDOMSTR/APPSIGN/Referer/
-        User-Agent），由本脚本在 /proxy.ts 转发时带上。
+        token 内含该分片要用的签名头：UID、APPID、APPRANDOMSTR、APPSIGN、Referer、
+        User-Agent，由本脚本在 /proxy.ts 转发时带上。
         """
         origin = self.origin
         out = []
@@ -1042,8 +1019,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     self.playlist(client, query["id"][0])
                 else:
                     self.live()
-            elif path in ("/proxy.ts", "/proxy"):
-                token = query.get("ts", query.get("url", [None]))[0]
+            elif path == "/proxy.ts":
+                token = query.get("ts", [None])[0]
                 if not token:
                     self.text(400, "missing proxy ts token\n")
                     return
@@ -1064,7 +1041,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.send(200, body)
 
     def follow_master(self, client, stream, text, final_url):
-        """遇到主列表（EXT-X-STREAM-INF）时跟随第一个子列表，取到媒体列表为止。"""
+        """遇到主列表 EXT-X-STREAM-INF 时跟随第一个子列表，取到媒体列表为止。"""
         for _ in range(3):
             lines = [ln.strip() for ln in text.replace("\r\n", "\n").splitlines()]
             variant = ""
@@ -1089,8 +1066,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.send(200, self.rewrite(text, final_url, stream.headers), extra=extra)
 
     def proxy_ts(self, client, target, headers=None):
-        # token 自带签名头时优先用；否则按分片归属的频道回查
-        headers = dict(headers) if headers else client.playback_headers_for(target)
+        headers = dict(headers or {})
         # Range 透传给上游，播放器拖动时不用整片重下
         if self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
@@ -1105,13 +1081,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 
 def encode_ts_token(url, headers):
-    """分片 token：JSON {u, h}（url + 签名头）。"""
+    """分片 token：JSON 字段 u 为 url，h 为签名头。"""
     payload = json.dumps({"u": url, "h": headers or {}}, separators=(",", ":"), ensure_ascii=False)
     return payload.encode("utf-8")
 
 
 def decode_ts_token(token):
-    """解析 JSON {u, h} token，返回 (url, headers)。"""
+    """解析 JSON token，返回 url 与 headers。"""
     try:
         text = b64u_decode(token).decode("utf-8")
     except Exception as exc:
