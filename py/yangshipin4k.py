@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-央视频 CCTV-4K / 8K / 16-4K 真 4K 直播本地代理
+央视频 CCTV 多频道直播本地代理（4K / 8K / 高清共 26 路）
 
     python yangshipin4k.py              启动，默认 8080
     python yangshipin4k.py --port 8080
@@ -25,7 +25,8 @@
   5. live/v1/02 请求体为 {"guid": AES-GCM 加密的空串}，密钥是 session_key，返回加密的
      appSecret。VDN getstream 的 APPSIGN 由 AK、appSecret 与 APPRANDOMSTR 拼接后做 md5。
   6. 播放链接按设备与启动会话签发，自带 wsSecret/wsTime 签名参数，拿到后长期有效。
-     脚本固定使用同一套设备身份，解析结果在内存中复用，不按 TTL 过期重新解析。
+     设备身份每次本地随机生成，被风控拒绝即换下一套；启动时并行抢一套通过校验的
+     身份，解析结果在内存中复用，不按 TTL 过期重新解析。
 """
 import base64
 import binascii
@@ -75,15 +76,37 @@ RESULT_GET_INVALID = 2
 RESULT_REGISTERED_ELSEWHERE = 694
 RESULT_REGISTER_RETRY_LATER = 695
 
-APP_CHANNEL = "CCTV"  # Manifest meta-data CCTV_TV_CHANNEL
-VERSION = "1.4.2"     # yspdstpzs versionName
-RATE = "36p"
+APP_CHANNEL = "CCTV"  # 对应 APK 清单里的 meta-data 字段 CCTV_TV_CHANNEL
+VERSION = "1.4.2"     # 央视频电视投屏助手的 versionName
 
 # key 对应 live_id、名称、分组
 CHANNELS = {
     "cctv4k": ("Live1767871224782105", "CCTV-4K 超高清", "央视频 4K"),
     "cctv8k": ("Live1688400593818102", "CCTV-8K", "央视频 4K"),
     "cctv164k": ("Live1704966749996185", "CCTV-16 4K", "央视频 4K"),
+    "cctv1": ("Live1717729995180256", "CCTV-1 综合", "央视频-CCTV"),
+    "cctv2": ("Live1718261577870260", "CCTV-2 财经", "央视频-CCTV"),
+    "cctv3": ("Live1718261955077261", "CCTV-3 综艺", "央视频-CCTV"),
+    "cctv4": ("Live1718276148119264", "CCTV-4 中文国际", "央视频-CCTV"),
+    "cctv5": ("Live1719474204987287", "CCTV-5 体育", "央视频-CCTV"),
+    "cctv5p": ("Live1719473996025286", "CCTV-5+ 体育赛事", "央视频-CCTV"),
+    "cctv7": ("Live1718276412224269", "CCTV-7 国防军事", "央视频-CCTV"),
+    "cctv8": ("Live1718276458899270", "CCTV-8 电视剧", "央视频-CCTV"),
+    "cctv9": ("Live1718276503187272", "CCTV-9 纪录", "央视频-CCTV"),
+    "cctv10": ("Live1718276550002273", "CCTV-10 科教", "央视频-CCTV"),
+    "cctv11": ("Live1718276603690275", "CCTV-11 戏曲", "央视频-CCTV"),
+    "cctv12": ("Live1718276623932276", "CCTV-12 社会与法", "央视频-CCTV"),
+    "cctv13": ("Live1718276575708274", "CCTV-13 新闻", "央视频-CCTV"),
+    "cctv14": ("Live1718276498748271", "CCTV-14 少儿", "央视频-CCTV"),
+    "cctv15": ("Live1718276319614267", "CCTV-15 音乐", "央视频-CCTV"),
+    "cctv16": ("Live1718276256572265", "CCTV-16 奥林匹克", "央视频-CCTV"),
+    "cctv17": ("Live1718276138318263", "CCTV-17 农业农村", "央视频-CCTV"),
+    "cgtn": ("Live1719392219423280", "CGTN", "央视频-CGTN"),
+    "cgtnfr": ("Live1719392670442283", "CGTN 法语", "央视频-CGTN"),
+    "cgtnru": ("Live1719392779653284", "CGTN 俄语", "央视频-CGTN"),
+    "cgtnar": ("Live1719392885692285", "CGTN 阿拉伯语", "央视频-CGTN"),
+    "cgtnes": ("Live1719392560433282", "CGTN 西班牙语", "央视频-CGTN"),
+    "cgtndoc": ("Live1719392360336281", "CGTN 纪录", "央视频-CGTN"),
 }
 
 
@@ -91,6 +114,7 @@ CHANNELS = {
 # 屏参、型号、版本需要与指纹串自洽。
 TV = [
     {"brand": "Sony", "manufacturer": "Sony", "model": "XR-85Z9K", "report_model": "XR85Z9K", "hardware": "mt5895", "board": "mt5895", "version_id": "SONYTV.2022.XR_85Z9K", "screen_param": "7680-4320-280", "cast_model": "XR-85Z9K"},
+    {"brand": "HUAWEI", "manufacturer": "HUAWEI", "model": "HD85THAA", "report_model": "HD85THAA", "hardware": "Honghu898", "board": "HD85THAA", "version_id": "HD85THAA 4.2.0", "screen_param": "3840-2160-280", "cast_model": "HD85THAA"},
 ]
 
 MASK64 = (1 << 64) - 1
@@ -106,6 +130,11 @@ def short_text(data, limit=300):
     if not isinstance(data, str):
         data = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return data.replace("\r", " ").replace("\n", " ")[:limit]
+
+
+def ensure_ok(status, raw, label):
+    if not 200 <= status < 300:
+        raise RuntimeError("%s HTTP %d: %s" % (label, status, short_text(raw)))
 
 
 def sha256_hex(text):
@@ -347,6 +376,7 @@ def _read_der_tlv(data, pos):
     return tag, pos, pos + length
 
 
+@functools.lru_cache(maxsize=1)
 def _parse_rsa_public_key(der):
     tag, start, _end = _read_der_tlv(der, 0)
     if tag != 0x30:
@@ -385,8 +415,7 @@ def rsa_encrypt_device_id(device_id):
 
 
 # 设备身份与状态
-def build_profile(android_id, mac, t=None):
-    t = t or TV[0]
+def build_profile(android_id, mac, t):
     brand_id = slug(t["brand"])
     device = "%s_%s" % (brand_id, slug(t["model"]))
     width, height = t["screen_param"].split("-")[:2]
@@ -433,7 +462,6 @@ def compute_x_fingerprint(x_uid, ts_ms):
 
 @dataclasses.dataclass
 class Stream:
-    channel: str
     url: str
     rate: str
     rate_name: str
@@ -445,12 +473,10 @@ class BlockedError(RuntimeError):
 
 
 class Ysp4k:
-    def __init__(self, app_channel=APP_CHANNEL, version=VERSION, rate=RATE,
-                 timeout=15.0):
+    def __init__(self, app_channel=APP_CHANNEL, version=VERSION):
         self.app_channel = app_channel
         self.version = version
-        self.rate = rate
-        self.timeout = timeout
+        self.timeout = 15.0
         self.lock = threading.RLock()
         handlers = [
             urllib.request.ProxyHandler({}),
@@ -463,15 +489,18 @@ class Ysp4k:
         self._init_device()
 
     # ------------------------------------------------------------------ 设备身份
+    def _reset_session(self):
+        self.xfp = ""
+        self.session_key = ""
+        self.cloud_guid = ""
+
     def _init_device(self):
-        template = TV[0]
+        template = secrets.choice(TV)
         self.profile = build_profile(secrets.token_hex(8), random_mac(), template)
         self.x_uid = compute_x_uid(self.profile)
         self.screen_param = template["screen_param"]
         self.cast_model = template["cast_model"]
-        self.xfp = ""
-        self.session_key = ""
-        self.cloud_guid = ""
+        self._reset_session()
 
     # ------------------------------------------------------------------ HTTP 基础
     def request(self, method, url, headers=None, data=None, timeout=None):
@@ -598,26 +627,15 @@ class Ysp4k:
         }
         data = urllib.parse.urlencode([("info", text)]).encode("utf-8")
         status, _h, raw, _u = self.request("POST", COLLECT_REPORT, headers, data)
-        if not 200 <= status < 300:
-            raise RuntimeError("collect report HTTP %d: %s" % (status, short_text(raw)))
+        ensure_ok(status, raw, "collect report")
 
     def dictionary_obtain(self):
-        headers = {
-            "X-Uid": "ROOT",
-            "X-Fingerprint": "ROOT",
-            "X-Nonce": str(uuid.uuid4()),
-            "X-Timestamp": str(now_ms()),
-            "X-Version": self.version,
-            "UID": "ROOT",
-            "Referer": "api.cctv.cn",
-            "User-Agent": APP_TYPE,
-            "appChannel": "ROOT",
-            "Connection": "Keep-Alive",
-            "Accept-Encoding": "gzip",
-        }
+        # 该接口固定以 ROOT 身份请求，与设备身份无关
+        headers = self.make_headers()
+        headers.update({"UID": "ROOT", "appChannel": "ROOT",
+                        "X-Uid": "ROOT", "X-Fingerprint": "ROOT"})
         status, _h, raw, _u = self.request("POST", DICTIONARY, headers, b"")
-        if not 200 <= status < 300:
-            raise RuntimeError("dictionary HTTP %d: %s" % (status, short_text(raw)))
+        ensure_ok(status, raw, "dictionary")
 
     # ------------------------------------------------------------------ 启动行为链
     def app_start(self):
@@ -636,6 +654,7 @@ class Ysp4k:
         self.session_key = gcm_decrypt_b64(encrypted, self.xfp[:32])
 
     def app_event(self):
+        # 上报类接口失败不影响启动链，由 bootstrap 统一忽略异常
         t = now_ms()
         value = self.common_value(t, "")
         value.update({
@@ -647,10 +666,7 @@ class Ysp4k:
             "channel": self.app_channel,
             "pre_version": self.version,
         })
-        status, _h, raw, _u = self.post_json(REPORT_SINGLE, {"key": "event", "value": value},
-                                             uid="")
-        if not 200 <= status < 300:
-            raise RuntimeError("app event HTTP %d: %s" % (status, short_text(raw)))
+        self.post_json(REPORT_SINGLE, {"key": "event", "value": value}, uid="")
 
     def _page_value(self, session_id, start_ms, end_ms):
         value = self.common_value(end_ms + 2, "")
@@ -667,28 +683,17 @@ class Ysp4k:
     def page_flows(self, session_id):
         end_ms = now_ms()
         start_ms = end_ms - 1000
-        self.collect_report({"key": "page_d1",
-                             "value": self._page_value(session_id, start_ms, end_ms)})
-        status, _h, raw, _u = self.post_json(
-            REPORT_SINGLE,
-            {"key": "page_d1", "value": self._page_value(session_id, start_ms, end_ms)})
-        if not 200 <= status < 300:
-            raise RuntimeError("page event HTTP %d: %s" % (status, short_text(raw)))
+        value = self._page_value(session_id, start_ms, end_ms)
+        self.collect_report({"key": "page_d1", "value": value})
+        self.post_json(REPORT_SINGLE, {"key": "page_d1", "value": value})
 
-    def cloud_get(self):
+    def _cloud_api(self, url):
         body = {"device_name": APP_NAME, "device_id": rsa_encrypt_device_id(self.x_uid)}
-        status, _h, raw, _u = self.post_json(CLOUD_GET, body)
-        value = self._json(raw)
-        return status, value
-
-    def cloud_register(self):
-        body = {"device_name": APP_NAME, "device_id": rsa_encrypt_device_id(self.x_uid)}
-        status, _h, raw, _u = self.post_json(CLOUD_REGISTER, body)
-        value = self._json(raw)
-        return status, value
+        status, _h, raw, _u = self.post_json(url, body)
+        return self._json(raw)
 
     def cloud_registration_flow(self):
-        _, value = self.cloud_get()
+        value = self._cloud_api(CLOUD_GET)
         code = parse_result_code(value)
         if code == RESULT_OK:
             guid = extract_guid(value)
@@ -699,7 +704,7 @@ class Ysp4k:
         last_code = None
         guid = ""
         for _ in range(2):
-            _, value = self.cloud_register()
+            value = self._cloud_api(CLOUD_REGISTER)
             last_code = parse_result_code(value)
             guid = extract_guid(value)
             if guid or last_code != RESULT_REGISTER_RETRY_LATER:
@@ -707,8 +712,7 @@ class Ysp4k:
         if guid:
             return guid
         if last_code in (RESULT_OK, RESULT_REGISTERED_ELSEWHERE, RESULT_GET_INVALID):
-            _, value = self.cloud_get()
-            return extract_guid(value)
+            return extract_guid(self._cloud_api(CLOUD_GET))
         return ""
 
     def device_info_report(self):
@@ -725,45 +729,36 @@ class Ysp4k:
             "system_info": "13/33",
             "guid": self.cloud_guid,
         })
-        status, _h, raw, _u = self.post_json(REPORT_SINGLE,
-                                             {"key": "app_device_info", "value": value})
-        if not 200 <= status < 300:
-            raise RuntimeError("device info HTTP %d: %s" % (status, short_text(raw)))
+        self.post_json(REPORT_SINGLE, {"key": "app_device_info", "value": value})
 
     def heartbeat(self):
         value = self.common_value(now_ms(), "")
         value.update({"network_type": "WiFi", "guid": self.cloud_guid, "other": ""})
         status, _h, raw, _u = self.post_json(REPORT_SINGLE,
                                              {"key": "app_heartbeat", "value": value})
-        if not 200 <= status < 300:
-            raise RuntimeError("heartbeat HTTP %d: %s" % (status, short_text(raw)))
+        ensure_ok(status, raw, "heartbeat")
         code = parse_result_code(self._json(raw))
         return "" if code is None else str(code)
 
     def index_flow(self):
         body = {"channel": self.app_channel, "source": "application"}
         status, _h, raw, _u = self.post_json(INDEX, body)
-        if not 200 <= status < 300:
-            raise RuntimeError("index HTTP %d: %s" % (status, short_text(raw)))
+        ensure_ok(status, raw, "index")
 
     def warmup(self):
         appcommon = self.appcommon()
         status, _h, raw, _u = self.post_form(DRM_CONFIG, [("appcommon", appcommon)])
-        if not 200 <= status < 300:
-            raise RuntimeError("drm config HTTP %d: %s" % (status, short_text(raw)))
+        ensure_ok(status, raw, "drm config")
         url = "%s?appcommon=%s" % (VERSION_CONFIG, urllib.parse.quote(appcommon, safe=""))
-        headers = self.make_headers("")
+        headers = self.make_headers()
         status, _h, raw, _u = self.request("GET", url, headers)
-        if not 200 <= status < 300:
-            raise RuntimeError("version config HTTP %d: %s" % (status, short_text(raw)))
+        ensure_ok(status, raw, "version config")
 
     def bootstrap(self):
         """完整执行 TV 端冷启动行为链，步骤缺失或顺序错误都会导致会话建立失败。"""
         with self.lock:
             # 先清空会话状态，中途失败时整体回滚，避免留下半成品会话
-            self.session_key = ""
-            self.xfp = ""
-            self.cloud_guid = ""
+            self._reset_session()
             try:
                 page_session_id = str(uuid.uuid4())
                 self.collect_report({"key": "app_start_d1",
@@ -791,21 +786,18 @@ class Ysp4k:
                 self.index_flow()
                 self.warmup()
             except Exception:
-                self.session_key = ""
-                self.xfp = ""
-                self.cloud_guid = ""
+                self._reset_session()
                 raise
 
     def prewarm(self):
-        """后台预热：启动链与频道无关，可在服务启动时提前跑完，首个请求只剩业务接口。"""
+        """后台预热：建立设备会话并验证该身份能否通过风控（live/v1/01）。被拒时抛 BlockedError。"""
         with self.lock:
-            if self.session_key:
-                return
+            self.bootstrap()
             try:
-                self.bootstrap()
-                print("预热完成: 设备会话已就绪", flush=True)
-            except Exception as exc:
-                print("预热失败: %s" % short_text(str(exc), 120), flush=True)
+                self.live_v1_01(next(iter(CHANNELS.values()))[0])
+            except BlockedError:
+                self._reset_session()
+                raise
 
     # ------------------------------------------------------------------ 业务接口
     def live_v1_01(self, live_id):
@@ -826,7 +818,8 @@ class Ysp4k:
             raise RuntimeError("live/v1/01 HTTP %d: %s" % (status, short_text(raw)))
         value = self._json(raw) or {}
         videos = (value.get("data") or {}).get("videoList") or []
-        video = next((v for v in videos if v.get("rate") == self.rate), None) or (videos[0] if videos else None)
+        # 取上游返回的第一档（实测即最高码率档，如 36p/8K、10p/4K）
+        video = videos[0] if videos else None
         if not video:
             raise RuntimeError("live/v1/01 未下发可用码率: %s" % short_text(raw))
         raw_url = video.get("url", "")
@@ -880,11 +873,20 @@ class Ysp4k:
             cached = self.streams.get(channel)
             if cached:
                 return cached
-            if not self.session_key:
-                self.bootstrap()
-            stream = self.resolve_once(channel, live_id)
-            self.streams[channel] = stream
-            return stream
+            last = None
+            for _ in range(15):
+                try:
+                    if not self.session_key:
+                        self.bootstrap()
+                    stream = self.resolve_once(channel, live_id)
+                    self.streams[channel] = stream
+                    return stream
+                except BlockedError as exc:
+                    # 设备身份被风控时换一套全新身份重试
+                    last = exc
+                    self.pending.clear()
+                    self._init_device()
+            raise last
 
     def resolve_once(self, channel, live_id):
         info = self.pending.get(channel)
@@ -895,7 +897,7 @@ class Ysp4k:
         final_url, app_sign, rnd = self.vdn_getstream(info["url"], app_secret)
         self.pending.pop(channel, None)
         return Stream(
-            channel=channel, url=final_url,
+            url=final_url,
             rate=info["rate"], rate_name=info["rate_name"],
             headers={
                 "UID": self.profile["android_id"],
@@ -953,7 +955,6 @@ def extract_guid(value):
 
 
 class ProxyServer(ThreadingHTTPServer):
-    allow_reuse_address = True
     daemon_threads = True
     client = None
 
@@ -976,8 +977,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        self.wfile.write(body)
 
     def text(self, code, text):
         self.send(code, text, "text/plain; charset=utf-8")
@@ -986,7 +986,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def origin(self):
         return "http://" + self.headers["Host"]
 
-    def rewrite(self, text, final_url, headers=None):
+    def rewrite(self, text, final_url, headers):
         """把 m3u8 里的分片改写为 /proxy.ts?ts=xxx，xxx 为 base64url 编码的 JSON token。
 
         token 内含该分片要用的签名头：UID、APPID、APPRANDOMSTR、APPSIGN、Referer、
@@ -1002,12 +1002,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 out.append(line)
                 continue
             url = urllib.parse.urljoin(final_url, line)
-            token = b64u_encode(encode_ts_token(url, headers or {}))
+            token = b64u_encode(encode_ts_token(url, headers))
             out.append("%s/proxy.ts?ts=%s" % (origin, token))
         return "\n".join(out) + "\n"
-
-    def do_HEAD(self):
-        self.do_GET()
 
     def do_GET(self):
         client = self.server.client
@@ -1065,13 +1062,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                  "X-Stream-Name": urllib.parse.quote(stream.rate_name or "")}
         self.send(200, self.rewrite(text, final_url, stream.headers), extra=extra)
 
-    def proxy_ts(self, client, target, headers=None):
-        headers = dict(headers or {})
+    def proxy_ts(self, client, target, headers):
+        headers = dict(headers)
         # Range 透传给上游，播放器拖动时不用整片重下
         if self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
-        status, rh, body, _ = client.request(
-            "GET", target, headers, timeout=max(client.timeout, 30.0))
+        status, rh, body, _ = client.request("GET", target, headers, timeout=30.0)
         ctype = rh.get("content-type") or "video/mp2t"
         extra = {}
         for key in ("content-range", "accept-ranges"):
@@ -1082,7 +1078,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 def encode_ts_token(url, headers):
     """分片 token：JSON 字段 u 为 url，h 为签名头。"""
-    payload = json.dumps({"u": url, "h": headers or {}}, separators=(",", ":"), ensure_ascii=False)
+    payload = json.dumps({"u": url, "h": headers}, separators=(",", ":"), ensure_ascii=False)
     return payload.encode("utf-8")
 
 
@@ -1111,10 +1107,40 @@ def decode_ts_token(token):
     return value, headers
 
 
+def prewarm_race(server, workers=3, rounds=10):
+    """并行预热多套设备身份，谁先通过风控谁上岗；全部失败则保留当前客户端自行重试。"""
+    won = threading.Event()
+
+    def worker():
+        for _ in range(rounds):
+            if won.is_set():
+                return
+            client = Ysp4k()
+            try:
+                client.prewarm()
+            except Exception as exc:
+                if not won.is_set():
+                    print("预热尝试未通过: %s" % short_text(str(exc), 100), flush=True)
+                continue
+            if not won.is_set():
+                server.client = client
+                won.set()
+                print("预热完成: 已锁定可用设备身份", flush=True)
+            return
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if not won.is_set():
+        print("预热失败: %d 轮均未锁定可用身份，将由首个请求继续重试" % rounds, flush=True)
+
+
 if __name__ == "__main__":
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8080
     server = ProxyServer(("127.0.0.1", port), ProxyHandler)
     server.client = Ysp4k()
     print("央视频 4K 直播代理已启动: http://127.0.0.1:%d/live.m3u8" % port, flush=True)
-    threading.Thread(target=server.client.prewarm, daemon=True).start()
+    threading.Thread(target=prewarm_race, args=(server,), daemon=True).start()
     server.serve_forever()
